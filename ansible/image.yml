@@ -1,0 +1,11 @@
+---
+- name: Prepare the Flask and Nginx image
+  hosts: all
+  become: true
+  gather_facts: false
+  pre_tasks:
+    - name: Wait for initial cloud-init
+      ansible.builtin.command: cloud-init status --wait
+      changed_when: false
+  roles:
+    - image

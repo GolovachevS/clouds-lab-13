@@ -1,0 +1,169 @@
+---
+- name: Create or reuse the QEMU VM from the Packer image
+  hosts: controller
+  gather_facts: false
+  tasks:
+    - name: Create VM directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: '0700'
+      loop:
+        - "{{ vm_dir }}"
+        - "{{ vm_dir }}/seed"
+
+    - name: Check whether this VM is running
+      ansible.builtin.shell: |
+        if [ -s "{{ vm_dir }}/qemu.pid" ]; then
+          ps -ww -p "$(cat "{{ vm_dir }}/qemu.pid")" -o command=
+        fi
+      register: vm_process
+      changed_when: false
+      failed_when: vm_process.rc not in [0, 1]
+
+    - name: Verify that the PID belongs to this VM
+      ansible.builtin.assert:
+        that:
+          - vm_process.stdout | trim | length == 0 or ('qemu-system-aarch64' in vm_process.stdout and vm_dir + '/disk.qcow2' in vm_process.stdout)
+        fail_msg: The PID file points to another process; it will not be stopped
+
+    - name: Prepare and start the VM
+      when: vm_process.stdout | trim | length == 0
+      block:
+        - name: Create the VM disk from our image
+          ansible.builtin.command:
+            argv: ["{{ qemu_prefix }}/bin/qemu-img", create, -f, qcow2, -F, qcow2, -b, "{{ image_path }}", "{{ vm_dir }}/disk.qcow2"]
+            creates: "{{ vm_dir }}/disk.qcow2"
+
+        - name: Set the SSH public key for the VM
+          ansible.builtin.copy:
+            dest: "{{ vm_dir }}/seed/user-data"
+            mode: '0600'
+            content: |
+              #cloud-config
+              users:
+                - default
+              ssh_pwauth: false
+              ssh_authorized_keys:
+                - {{ lookup('ansible.builtin.file', ssh_key + '.pub') }}
+
+        - name: Set the VM identity
+          ansible.builtin.copy:
+            dest: "{{ vm_dir }}/seed/meta-data"
+            mode: '0600'
+            content: |
+              instance-id: {{ vm_name }}
+              local-hostname: {{ vm_name }}
+
+        - name: Create the cloud-init disk using macOS hdiutil
+          ansible.builtin.command:
+            argv: [hdiutil, makehybrid, -iso, -joliet, -default-volume-name, cidata, -ov, -o, "{{ vm_dir }}/seed.iso", "{{ vm_dir }}/seed"]
+            creates: "{{ vm_dir }}/seed.iso"
+
+        - name: Remove a stale PID file
+          ansible.builtin.file:
+            path: "{{ vm_dir }}/qemu.pid"
+            state: absent
+
+        - name: Start QEMU
+          ansible.builtin.command:
+            argv:
+              - "{{ qemu_prefix }}/bin/qemu-system-aarch64"
+              - -name
+              - "{{ vm_name }}"
+              - -machine
+              - virt,accel=hvf
+              - -cpu
+              - host
+              - -smp
+              - '2'
+              - -m
+              - '2048'
+              - -bios
+              - "{{ qemu_prefix }}/share/qemu/edk2-aarch64-code.fd"
+              - -drive
+              - "file={{ vm_dir }}/disk.qcow2,if=virtio,format=qcow2"
+              - -device
+              - virtio-scsi-pci,id=scsi0
+              - -drive
+              - "file={{ vm_dir }}/seed.iso,if=none,id=seed,format=raw,media=cdrom,readonly=on"
+              - -device
+              - scsi-cd,drive=seed,bus=scsi0.0
+              - -netdev
+              - "user,id=net0,hostfwd=tcp:127.0.0.1:{{ ssh_port }}-:22,hostfwd=tcp:127.0.0.1:{{ http_port }}-:80"
+              - -device
+              - virtio-net-pci,netdev=net0
+              - -display
+              - none
+              - -monitor
+              - none
+              - -serial
+              - "file:{{ vm_dir }}/console.log"
+              - -pidfile
+              - "{{ vm_dir }}/qemu.pid"
+              - -daemonize
+
+    - name: Read the VM PID
+      ansible.builtin.command: "cat {{ vm_dir }}/qemu.pid"
+      register: vm_pid
+      changed_when: false
+
+- name: Start preinstalled services and check HTTP
+  hosts: application
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Wait for SSH
+      ansible.builtin.wait_for_connection:
+        timeout: 300
+
+    - name: Wait for cloud-init
+      ansible.builtin.command: cloud-init status --wait
+      changed_when: false
+
+    - name: Read our image identifier
+      ansible.builtin.command: cat /etc/lab13-image-id
+      register: baked_image
+      changed_when: false
+
+    - name: Verify that the VM uses our Packer image
+      ansible.builtin.assert:
+        that: baked_image.stdout == image_id
+
+    - name: Enable and start Flask and Nginx
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+      loop: [lab13, nginx]
+
+    - name: Reboot the VM to check autostart
+      ansible.builtin.reboot:
+        reboot_timeout: 300
+      when: verify_reboot | default(false) | bool
+
+    - name: Check services after reboot without restarting them manually
+      ansible.builtin.command: systemctl is-active lab13 nginx
+      changed_when: false
+      when: verify_reboot | default(false) | bool
+
+    - name: Check the Flask page through Nginx
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ http_port }}/"
+        status_code: 200
+        return_content: true
+      delegate_to: localhost
+      become: false
+      register: page
+      retries: 20
+      delay: 2
+      until: page.status == 200 and 'Sergey Golovachev' in page.content
+
+    - name: Show the application and VM identity
+      ansible.builtin.debug:
+        msg:
+          image: "{{ image_path }}"
+          image_id: "{{ baked_image.stdout }}"
+          url: "http://127.0.0.1:{{ http_port }}/"
+          http_status: "{{ page.status }}"
+          vm_pid: "{{ hostvars['localhost'].vm_pid.stdout }}"

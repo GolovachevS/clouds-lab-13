@@ -1,0 +1,14 @@
+.DS_Store
+.venv/
+.tools/
+.state/
+.cache/
+artifacts/
+__pycache__/
+*.pyc
+*.qcow2
+*.iso
+*.pem
+*.key
+*.pkrvars.hcl
+.local/

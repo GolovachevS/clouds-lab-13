@@ -1,0 +1,9 @@
+project_root: "{{ inventory_dir | dirname }}"
+image_id: lab13-golovachev-231
+image_path: "{{ project_root }}/artifacts/lab13/lab13.qcow2"
+vm_name: lab13-golovachev-231
+vm_dir: "{{ project_root }}/.state/vm"
+ssh_key: "{{ project_root }}/.local/lab_ed25519"
+ssh_port: 12222
+http_port: 18080
+qemu_prefix: /opt/homebrew

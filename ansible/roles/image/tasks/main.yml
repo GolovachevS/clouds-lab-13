@@ -1,0 +1,61 @@
+---
+- name: Install Python, Flask, Gunicorn and Nginx into the image
+  ansible.builtin.apt:
+    name: [python3, python3-flask, gunicorn, nginx]
+    state: present
+    update_cache: true
+    lock_timeout: 300
+    policy_rc_d: 101
+
+- name: Create the application directory
+  ansible.builtin.file:
+    path: /opt/lab13
+    state: directory
+    mode: '0755'
+
+- name: Copy the Flask application
+  ansible.builtin.copy:
+    src: app.py
+    dest: /opt/lab13/app.py
+    mode: '0644'
+
+- name: Install the systemd unit
+  ansible.builtin.copy:
+    src: lab13.service
+    dest: /etc/systemd/system/lab13.service
+    mode: '0644'
+
+- name: Configure Nginx reverse proxy
+  ansible.builtin.copy:
+    src: nginx.conf
+    dest: /etc/nginx/sites-available/lab13
+    mode: '0644'
+
+- name: Remove the default Nginx site
+  ansible.builtin.file:
+    path: /etc/nginx/sites-enabled/default
+    state: absent
+
+- name: Enable the application site
+  ansible.builtin.file:
+    src: /etc/nginx/sites-available/lab13
+    dest: /etc/nginx/sites-enabled/lab13
+    state: link
+
+- name: Validate Nginx configuration
+  ansible.builtin.command: nginx -t
+  changed_when: false
+
+- name: Leave preinstalled services stopped for deployment
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    daemon_reload: true
+    enabled: false
+    state: stopped
+  loop: [lab13, nginx]
+
+- name: Save our image identifier
+  ansible.builtin.copy:
+    dest: /etc/lab13-image-id
+    content: "{{ image_id }}\n"
+    mode: '0644'
